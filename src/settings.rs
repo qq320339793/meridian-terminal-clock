@@ -1,7 +1,7 @@
 use std::{
     collections::HashSet,
     fs::{self, File},
-    io::{self, BufReader, Write},
+    io::{self, Write},
     path::PathBuf,
     sync::LazyLock,
 };
@@ -97,9 +97,26 @@ impl Default for Settings {
 
 pub struct Store {
     pub path: PathBuf,
+    loaded: Option<Revision>,
+}
+
+#[derive(PartialEq, Eq)]
+enum Revision {
+    Missing,
+    Present(Vec<u8>),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SaveOutcome {
+    Saved,
+    Conflict,
 }
 
 impl Store {
+    pub fn new(path: PathBuf) -> Self {
+        Self { path, loaded: None }
+    }
+
     pub fn user() -> io::Result<Self> {
         let data_dir =
             dirs::data_local_dir().ok_or_else(|| io::Error::other("找不到用户数据目录"))?;
@@ -110,19 +127,25 @@ impl Store {
         } else {
             "meridianclock"
         };
-        Ok(Self {
-            path: data_dir.join(project).join("settings.json"),
-        })
+        Ok(Self::new(data_dir.join(project).join("settings.json")))
     }
 
-    pub fn load(&self) -> io::Result<Settings> {
-        let file = match File::open(&self.path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Settings::default()),
-            Err(error) => return Err(error),
+    fn revision(&self) -> io::Result<Revision> {
+        match fs::read(&self.path) {
+            Ok(bytes) => Ok(Revision::Present(bytes)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Revision::Missing),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn load(&mut self) -> io::Result<Settings> {
+        self.loaded = None;
+        let revision = self.revision()?;
+        let settings = match &revision {
+            Revision::Missing => Settings::default(),
+            Revision::Present(bytes) => serde_json::from_slice::<Settings>(bytes)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
         };
-        let settings: Settings = serde_json::from_reader(BufReader::new(file))
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         let mut unique = HashSet::new();
         if settings.cities.iter().any(|zone| {
             !unique.insert(zone.to_ascii_lowercase()) || WORLD_TIME_ZONES.get(zone).is_err()
@@ -136,10 +159,15 @@ impl Store {
                 "配置包含无效条目",
             ));
         }
+        self.loaded = Some(revision);
         Ok(settings)
     }
 
-    pub fn save(&self, settings: &Settings) -> io::Result<()> {
+    pub fn save(&mut self, settings: &Settings) -> io::Result<SaveOutcome> {
+        let loaded = self
+            .loaded
+            .as_ref()
+            .ok_or_else(|| io::Error::other("请先读取配置"))?;
         let parent = self
             .path
             .parent()
@@ -147,11 +175,25 @@ impl Store {
             .ok_or_else(|| io::Error::other("找不到配置文件的上级目录"))?;
         fs::create_dir_all(parent)?;
 
+        // The lock file keeps the same identity when settings.json is replaced.
+        let lock = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.path.with_extension("json.lock"))?;
+        lock.lock()?;
+        if &self.revision()? != loaded {
+            return Ok(SaveOutcome::Conflict);
+        }
+
+        let mut bytes = serde_json::to_vec_pretty(settings)?;
+        bytes.push(b'\n');
         let mut temporary = NamedTempFile::new_in(parent)?;
-        serde_json::to_writer_pretty(temporary.as_file_mut(), settings)?;
-        temporary.write_all(b"\n")?;
+        temporary.write_all(&bytes)?;
         temporary.as_file().sync_all()?;
         temporary.persist(&self.path)?;
-        Ok(())
+        self.loaded = Some(Revision::Present(bytes));
+        Ok(SaveOutcome::Saved)
     }
 }

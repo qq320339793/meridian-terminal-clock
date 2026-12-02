@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: Checks (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+
+    steps:
+      - name: Detect remote Git object format
+        id: git_format
+        shell: pwsh
+        env:
+          CHECKOUT_TOKEN: ${{ github.token }}
+        run: |
+          $server = $env:GITHUB_SERVER_URL.TrimEnd('/')
+          $repository = "$server/$env:GITHUB_REPOSITORY.git"
+          $credential = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("x-access-token:$env:CHECKOUT_TOKEN"))
+          Write-Output "::add-mask::$credential"
+          $env:GIT_CONFIG_COUNT = '1'
+          $env:GIT_CONFIG_KEY_0 = "http.$server/.extraheader"
+          $env:GIT_CONFIG_VALUE_0 = "AUTHORIZATION: basic $credential"
+          $head = git ls-remote --exit-code $repository HEAD
+          if ($LASTEXITCODE -ne 0 -or $head -notmatch '^([0-9a-f]{40}|[0-9a-f]{64})\s+HEAD$') {
+            throw "Could not determine the remote Git object format."
+          }
+          $objectFormat = if ($Matches[1].Length -eq 40) { 'sha1' } else { 'sha256' }
+          "object_format=$objectFormat" >> $env:GITHUB_OUTPUT
+
+      - name: Check out source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        env:
+          GIT_DEFAULT_HASH: ${{ steps.git_format.outputs.object_format }}
+        with:
+          persist-credentials: false
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test --locked

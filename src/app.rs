@@ -7,7 +7,7 @@ use crate::{
     clock::{
         Alarm, Repeat, Stopwatch, Timer, TimerPhase, hms, parse_alarm_time, parse_timer_duration,
     },
-    settings::{Settings, Store, city_matches},
+    settings::{SaveOutcome, Settings, Store, city_matches},
     theme::Theme,
 };
 
@@ -59,6 +59,13 @@ pub enum MouseAction {
     Preset(std::time::Duration),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputOutcome {
+    Ignored,
+    Changed,
+    Quit,
+}
+
 impl App {
     pub fn new(settings: Settings) -> Self {
         Self {
@@ -78,7 +85,7 @@ impl App {
     }
 
     pub fn open(store: io::Result<Store>) -> Self {
-        let loaded = store.and_then(|store| Ok((store.load()?, store)));
+        let loaded = store.and_then(|mut store| Ok((store.load()?, store)));
         match loaded {
             Ok((settings, store)) => {
                 let mut app = Self::new(settings);
@@ -122,40 +129,41 @@ impl App {
         self.notices.len() > before
     }
 
-    pub fn key(&mut self, key: KeyEvent, now: Instant) -> bool {
+    pub fn key(&mut self, key: KeyEvent, now: Instant) -> InputOutcome {
+        use InputOutcome::{Changed, Ignored, Quit};
         if key.kind == KeyEventKind::Release {
-            return false;
+            return Ignored;
         }
         let pressed = key.kind == KeyEventKind::Press;
         let code = letter_key(key.code);
-        if code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
-            return true;
+        if is_interrupt(key) {
+            return Quit;
         }
         if key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
         {
-            return false;
+            return Ignored;
         }
         if !self.notices.is_empty() {
-            match code {
+            return match code {
                 KeyCode::Enter if pressed => {
                     self.notices.clear();
                     self.notice = 0;
+                    Changed
                 }
                 KeyCode::Up | KeyCode::Down => {
-                    move_selection(&mut self.notice, self.notices.len(), code == KeyCode::Down);
+                    move_selection(&mut self.notice, self.notices.len(), code == KeyCode::Down)
                 }
-                _ => {}
-            }
-            return false;
+                _ => Ignored,
+            };
         }
         if let Some(modal) = self.modal.take() {
             self.modal = self.modal_key(modal, key);
-            return false;
+            return Changed;
         }
         match code {
-            KeyCode::Char('q') if pressed => return true,
+            KeyCode::Char('q') if pressed => return Quit,
             KeyCode::Char('?') if pressed => self.modal = Some(Modal::Help),
             KeyCode::Char('t') if pressed => {
                 let selected = Theme::ALL
@@ -165,19 +173,24 @@ impl App {
                 self.modal = Some(Modal::Theme(selected));
             }
             KeyCode::Char(number @ '1'..='4') if pressed => {
-                self.page = Page::ALL[number as usize - '1' as usize];
+                let page = Page::ALL[number as usize - '1' as usize];
+                if self.page == page {
+                    return Ignored;
+                }
+                self.page = page;
             }
             KeyCode::Tab | KeyCode::BackTab if pressed => {
                 self.page = self
                     .page
                     .cycle(code == KeyCode::Tab && !key.modifiers.contains(KeyModifiers::SHIFT));
             }
-            _ => self.page_key(code, pressed, now),
+            _ => return self.page_key(code, pressed, now),
         }
-        false
+        Changed
     }
 
-    pub fn mouse(&mut self, action: MouseAction, now: Instant) -> bool {
+    pub fn mouse(&mut self, action: MouseAction, now: Instant) -> InputOutcome {
+        use InputOutcome::{Changed, Ignored};
         match action {
             MouseAction::Key(code) => self.key(KeyEvent::new(code, KeyModifiers::NONE), now),
             MouseAction::Preset(duration) => {
@@ -188,12 +201,13 @@ impl App {
                 {
                     self.timer.duration = duration;
                     self.timer.phase = TimerPhase::Ready;
+                    return Changed;
                 }
-                false
+                Ignored
             }
             MouseAction::Select(index) => {
                 if !self.notices.is_empty() {
-                    return false;
+                    return Ignored;
                 }
                 match &mut self.modal {
                     Some(Modal::Theme(selected)) if index < Theme::ALL.len() => *selected = index,
@@ -209,24 +223,31 @@ impl App {
                     None => match self.page {
                         Page::World if index < self.settings.cities.len() => self.city = index,
                         Page::Alarms if index < self.settings.alarms.len() => self.alarm = index,
-                        Page::Stopwatch if index < self.stopwatch.laps.len() => self.lap = index,
-                        _ => {}
+                        Page::Stopwatch
+                            if index < self.stopwatch.laps.len() && self.lap != index =>
+                        {
+                            self.lap = index;
+                        }
+                        _ => return Ignored,
                     },
-                    _ => {}
+                    _ => return Ignored,
                 }
-                false
+                Changed
             }
         }
     }
 
-    fn page_key(&mut self, code: KeyCode, pressed: bool, now: Instant) {
+    fn page_key(&mut self, code: KeyCode, pressed: bool, now: Instant) -> InputOutcome {
+        use InputOutcome::{Changed, Ignored};
         match self.page {
             Page::World => match code {
-                KeyCode::Up | KeyCode::Down => move_selection(
-                    &mut self.city,
-                    self.settings.cities.len(),
-                    code == KeyCode::Down,
-                ),
+                KeyCode::Up | KeyCode::Down => {
+                    return move_selection(
+                        &mut self.city,
+                        self.settings.cities.len(),
+                        code == KeyCode::Down,
+                    );
+                }
                 KeyCode::Char('a') if pressed => {
                     self.modal = Some(Modal::City(CityPicker {
                         query: String::new(),
@@ -239,42 +260,45 @@ impl App {
                     self.city = self.city.min(self.settings.cities.len().saturating_sub(1));
                     self.save();
                 }
-                _ => {}
+                _ => return Ignored,
             },
             Page::Alarms => match code {
-                KeyCode::Up | KeyCode::Down => move_selection(
-                    &mut self.alarm,
-                    self.settings.alarms.len(),
-                    code == KeyCode::Down,
-                ),
+                KeyCode::Up | KeyCode::Down => {
+                    return move_selection(
+                        &mut self.alarm,
+                        self.settings.alarms.len(),
+                        code == KeyCode::Down,
+                    );
+                }
                 KeyCode::Char('a') if pressed => {
                     self.modal = Some(Modal::Alarm(AlarmEditor::new(None)));
                 }
                 KeyCode::Char('e') if pressed => {
-                    if let Some(alarm) = self.settings.alarms.get(self.alarm) {
-                        self.modal =
-                            Some(Modal::Alarm(AlarmEditor::new(Some((self.alarm, alarm)))));
-                    }
+                    let Some(alarm) = self.settings.alarms.get(self.alarm) else {
+                        return Ignored;
+                    };
+                    self.modal = Some(Modal::Alarm(AlarmEditor::new(Some((self.alarm, alarm)))));
                 }
                 KeyCode::Char(' ') if pressed => {
-                    if let Some(alarm) = self.settings.alarms.get_mut(self.alarm) {
-                        alarm.enabled = !alarm.enabled;
-                        if alarm.enabled && alarm.repeat == Repeat::Once {
-                            alarm.last_fired = None;
-                        }
-                        self.save();
+                    let Some(alarm) = self.settings.alarms.get_mut(self.alarm) else {
+                        return Ignored;
+                    };
+                    alarm.enabled = !alarm.enabled;
+                    if alarm.enabled && alarm.repeat == Repeat::Once {
+                        alarm.last_fired = None;
                     }
+                    self.save();
                 }
                 KeyCode::Delete if pressed && self.alarm < self.settings.alarms.len() => {
                     self.settings.alarms.remove(self.alarm);
                     self.alarm = self.alarm.min(self.settings.alarms.len().saturating_sub(1));
                     self.save();
                 }
-                _ => {}
+                _ => return Ignored,
             },
             Page::Stopwatch => match code {
                 KeyCode::Up | KeyCode::Down => {
-                    move_selection(
+                    return move_selection(
                         &mut self.lap,
                         self.stopwatch.laps.len(),
                         code == KeyCode::Down,
@@ -289,7 +313,7 @@ impl App {
                     self.stopwatch = Stopwatch::default();
                     self.lap = 0;
                 }
-                _ => {}
+                _ => return Ignored,
             },
             Page::Timer => match code {
                 KeyCode::Left | KeyCode::Right if self.timer.can_edit() => {
@@ -302,10 +326,13 @@ impl App {
                     }));
                 }
                 KeyCode::Char(' ') if pressed => self.timer.toggle(now),
-                KeyCode::Char('r') if pressed => self.timer.phase = TimerPhase::Ready,
-                _ => {}
+                KeyCode::Char('r') if pressed && self.timer.phase != TimerPhase::Ready => {
+                    self.timer.phase = TimerPhase::Ready;
+                }
+                _ => return Ignored,
             },
         }
+        Changed
     }
 
     fn modal_key(&mut self, mut modal: Modal, key: KeyEvent) -> Option<Modal> {
@@ -339,11 +366,13 @@ impl App {
                         return None;
                     }
                 }
-                KeyCode::Up | KeyCode::Down => move_selection(
-                    &mut picker.selected,
-                    picker.matches.len(),
-                    key.code == KeyCode::Down,
-                ),
+                KeyCode::Up | KeyCode::Down => {
+                    move_selection(
+                        &mut picker.selected,
+                        picker.matches.len(),
+                        key.code == KeyCode::Down,
+                    );
+                }
                 _ => {
                     if edit_text(&mut picker.query, key.code, 100) {
                         picker.matches = city_matches(&picker.query, &self.settings.cities);
@@ -427,13 +456,22 @@ impl App {
     }
 
     fn save(&mut self) {
-        if let Some(store) = &self.store {
-            self.storage_warning = store
-                .save(&self.settings)
-                .err()
-                .map(|error| format!("无法保存配置。{error}"));
+        if let Some(store) = &mut self.store {
+            self.storage_warning = match store.save(&self.settings) {
+                Ok(SaveOutcome::Saved) => None,
+                Ok(SaveOutcome::Conflict) => {
+                    Some("配置冲突。修改仅在此窗口，请记录后重启。".into())
+                }
+                Err(error) => Some(format!("无法保存配置。{error}")),
+            };
         }
     }
+}
+
+pub fn is_interrupt(key: KeyEvent) -> bool {
+    key.kind != KeyEventKind::Release
+        && letter_key(key.code) == KeyCode::Char('c')
+        && key.modifiers.contains(KeyModifiers::CONTROL)
 }
 
 fn letter_key(code: KeyCode) -> KeyCode {
@@ -443,12 +481,17 @@ fn letter_key(code: KeyCode) -> KeyCode {
     }
 }
 
-fn move_selection(selected: &mut usize, len: usize, down: bool) {
-    *selected = if down {
+fn move_selection(selected: &mut usize, len: usize, down: bool) -> InputOutcome {
+    let next = if down {
         selected.saturating_add(1).min(len.saturating_sub(1))
     } else {
         selected.saturating_sub(1)
     };
+    if next == *selected {
+        return InputOutcome::Ignored;
+    }
+    *selected = next;
+    InputOutcome::Changed
 }
 
 fn edit_text(text: &mut String, key: KeyCode, maximum: usize) -> bool {

@@ -66,8 +66,15 @@ impl MouseTargets {
     }
 }
 
-pub fn draw(frame: &mut Frame, app: &App, wall: &ZonedDateTime, now: Instant) -> MouseTargets {
+#[derive(Default)]
+pub struct RenderedFrame {
+    pub mouse: MouseTargets,
+    pub notice_visible: bool,
+}
+
+pub fn draw(frame: &mut Frame, app: &App, wall: &ZonedDateTime, now: Instant) -> RenderedFrame {
     let mut mouse = MouseTargets::default();
+    let has_notice = !app.notices.is_empty();
     let palette = &app.theme().palette();
     let screen = frame.area();
     frame.render_widget(
@@ -80,12 +87,17 @@ pub fn draw(frame: &mut Frame, app: &App, wall: &ZonedDateTime, now: Instant) ->
             Line::styled("请将终端扩大到 56 × 20", Style::new().fg(palette.text)).centered(),
         ]);
         frame.render_widget(message, centered(screen, screen.width, 2));
-        if !app.notices.is_empty() && screen.height > 2 {
-            let message =
-                Paragraph::new("有到时提醒 · Enter 确认").style(Style::new().fg(palette.warning));
+        let notice = "有到时提醒 · Enter 确认";
+        let notice_visible =
+            has_notice && screen.height > 2 && usize::from(screen.width) >= notice.width();
+        if notice_visible {
+            let message = Paragraph::new(notice).style(Style::new().fg(palette.warning));
             frame.render_widget(message, row(screen, 0));
         }
-        return mouse;
+        return RenderedFrame {
+            mouse,
+            notice_visible,
+        };
     }
 
     let area = centered(
@@ -108,11 +120,14 @@ pub fn draw(frame: &mut Frame, app: &App, wall: &ZonedDateTime, now: Instant) ->
         mouse = MouseTargets::default();
         overlays::modal(frame, area, modal, app.settings.theme, palette, &mut mouse);
     }
-    if !app.notices.is_empty() {
+    if has_notice {
         mouse = MouseTargets::default();
         overlays::notice(frame, area, app, palette, &mut mouse);
     }
-    mouse
+    RenderedFrame {
+        mouse,
+        notice_visible: has_notice,
+    }
 }
 
 fn header(

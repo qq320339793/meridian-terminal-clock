@@ -6,7 +6,7 @@
 
 在支持 Unicode 的终端中运行。Windows x64 可下载 ZIP，解压后运行 `meridian-terminal-clock.exe`。 [GitHub Releases](https://github.com/qq320339793/meridian-terminal-clock/releases)
 
-从源码运行需要 Rust 和 Cargo。
+从源码运行需要 Rust 1.89 或更新版本及 Cargo。
 
 ```sh
 cargo run
@@ -16,7 +16,7 @@ cargo run
 
 点击顶部标签或按 `1`–`4`、`Tab` 切页。按 `T` 切换主题，按 `?` 查看快捷键，按 `Q` 退出。
 
-城市、闹钟和主题会自动保存。闹钟在应用运行时弹窗提醒。
+城市、闹钟和主题会自动保存。多个窗口编辑同一份配置时，如果其他窗口已更新配置，当前窗口会提示冲突，修改仅保留在该窗口。记录修改后可重启读取最新配置。闹钟在应用运行时弹窗提醒。
 
 ## 发布
 

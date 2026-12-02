@@ -1,5 +1,7 @@
 use std::{
     fs,
+    sync::Barrier,
+    thread,
     time::{Duration, Instant},
 };
 
@@ -12,15 +14,19 @@ use ratatui::{
     Terminal,
     backend::TestBackend,
     buffer::Buffer,
-    crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind},
+    crossterm::event::{
+        Event, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    },
     layout::Position,
     style::Color,
 };
 
 use crate::{
-    app::{App, Modal, Page},
+    EventOutcome,
+    app::{App, InputOutcome, Modal, Page},
     clock::{Alarm, Repeat, Stopwatch, Timer, TimerPhase, parse_alarm_time, parse_timer_duration},
-    settings::{Settings, Store, WORLD_TIME_ZONES, city_matches},
+    handle_event,
+    settings::{SaveOutcome, Settings, Store, WORLD_TIME_ZONES, city_matches},
     theme::Theme,
     ui,
 };
@@ -47,7 +53,10 @@ fn alarm(time: &str, repeat: Repeat) -> Alarm {
 }
 
 fn key(app: &mut App, code: KeyCode, now: Instant) {
-    assert!(!app.key(KeyEvent::new(code, KeyModifiers::NONE), now));
+    assert_ne!(
+        app.key(KeyEvent::new(code, KeyModifiers::NONE), now),
+        InputOutcome::Quit
+    );
 }
 
 fn input(app: &mut App, text: &str, now: Instant) {
@@ -163,37 +172,38 @@ fn time_input_enforces_24_hour_alarm_and_countdown_limits() {
 #[test]
 fn settings_round_trip_and_invalid_files_are_preserved() {
     let directory = tempfile::tempdir().unwrap();
-    let store = Store {
-        path: directory.path().join("meridian/settings.json"),
-    };
+    let mut store = Store::new(directory.path().join("meridian/settings.json"));
     assert_eq!(store.load().unwrap(), Settings::default());
     let mut settings = Settings {
         cities: Vec::new(),
         alarms: vec![alarm("07:00", Repeat::Daily)],
         ..Settings::default()
     };
-    store.save(&settings).unwrap();
+    assert_eq!(store.save(&settings).unwrap(), SaveOutcome::Saved);
     settings.alarms[0].last_fired = Some(Date::new(2026, 4, 15).unwrap());
     settings.cities.push("Asia/Tokyo".into());
-    store.save(&settings).unwrap();
-    let reopened = Store {
-        path: store.path.clone(),
-    };
+    assert_eq!(store.save(&settings).unwrap(), SaveOutcome::Saved);
+    let mut reopened = Store::new(store.path.clone());
     assert_eq!(reopened.load().unwrap(), settings);
     fs::write(&reopened.path, "broken JSON").unwrap();
+    assert_eq!(reopened.save(&settings).unwrap(), SaveOutcome::Conflict);
     assert_eq!(
         reopened.load().unwrap_err().kind(),
         std::io::ErrorKind::InvalidData
     );
-    assert_eq!(fs::read_to_string(&reopened.path).unwrap(), "broken JSON");
+    let mut app = App::open(Ok(reopened));
+    let now = Instant::now();
+    input(&mut app, "t", now);
+    key(&mut app, KeyCode::Down, now);
+    key(&mut app, KeyCode::Enter, now);
+    assert!(app.storage_warning.unwrap().contains("无法读取配置"));
+    assert_eq!(fs::read_to_string(&store.path).unwrap(), "broken JSON");
 }
 
 #[test]
 fn legacy_settings_keep_their_json_values_and_reject_unknown_zones() {
     let directory = tempfile::tempdir().unwrap();
-    let store = Store {
-        path: directory.path().join("settings.json"),
-    };
+    let mut store = Store::new(directory.path().join("settings.json"));
     let legacy = serde_json::json!({
         "cities": ["Asia/Shanghai", "US/Eastern", "UTC"],
         "alarms": [
@@ -210,7 +220,7 @@ fn legacy_settings_keep_their_json_values_and_reject_unknown_zones() {
         settings.alarms[0].last_fired,
         Some(Date::new(2026, 4, 15).unwrap())
     );
-    store.save(&settings).unwrap();
+    assert_eq!(store.save(&settings).unwrap(), SaveOutcome::Saved);
     let saved: serde_json::Value = serde_json::from_slice(&fs::read(&store.path).unwrap()).unwrap();
     assert_eq!(saved, legacy);
     assert_eq!(store.load().unwrap(), settings);
@@ -224,6 +234,67 @@ fn legacy_settings_keep_their_json_values_and_reject_unknown_zones() {
         std::io::ErrorKind::InvalidData
     );
     assert_eq!(fs::read_to_string(&store.path).unwrap(), invalid);
+}
+
+#[test]
+fn stale_window_keeps_session_edits_without_overwriting_the_alarm() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.json");
+    let mut first = App::open(Ok(Store::new(path.clone())));
+    let mut second = App::open(Ok(Store::new(path.clone())));
+    let now = Instant::now();
+
+    input(&mut first, "2a0730", now);
+    key(&mut first, KeyCode::Enter, now);
+    input(&mut second, "t", now);
+    key(&mut second, KeyCode::Down, now);
+    key(&mut second, KeyCode::Enter, now);
+
+    assert_eq!(second.settings.theme, Theme::Latte);
+    assert!(
+        second
+            .storage_warning
+            .as_deref()
+            .unwrap()
+            .contains("配置冲突")
+    );
+    let saved = Store::new(path).load().unwrap();
+    assert_eq!(saved.alarms, first.settings.alarms);
+    assert_eq!(saved.theme, Theme::Meridian);
+}
+
+#[test]
+fn simultaneous_saves_allow_only_one_writer_from_the_same_revision() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.json");
+    let mut initial = Store::new(path.clone());
+    let settings = initial.load().unwrap();
+    assert_eq!(initial.save(&settings).unwrap(), SaveOutcome::Saved);
+    let ready = Barrier::new(2);
+
+    let results = thread::scope(|scope| {
+        let save = |theme| {
+            let mut store = Store::new(path.clone());
+            let mut settings = store.load().unwrap();
+            settings.theme = theme;
+            ready.wait();
+            (theme, store.save(&settings).unwrap())
+        };
+        let first = scope.spawn(move || save(Theme::Latte));
+        let second = scope.spawn(move || save(Theme::Mocha));
+        [first.join().unwrap(), second.join().unwrap()]
+    });
+
+    let saved = Store::new(path).load().unwrap();
+    for (theme, outcome) in results {
+        let expected = if theme == saved.theme {
+            SaveOutcome::Saved
+        } else {
+            SaveOutcome::Conflict
+        };
+        assert_eq!(outcome, expected);
+    }
+    assert!(matches!(saved.theme, Theme::Latte | Theme::Mocha));
 }
 
 #[cfg(windows)]
@@ -293,10 +364,140 @@ fn concurrent_alarm_and_timer_notices_return_to_the_same_editor() {
 }
 
 #[test]
+fn enter_cannot_acknowledge_an_alarm_before_its_first_frame() {
+    let now = Instant::now();
+    let mut app = App::new(Settings::default());
+    app.settings.alarms.push(alarm("07:00", Repeat::Daily));
+    input(&mut app, "2a0830", now);
+    key(&mut app, KeyCode::Tab, now);
+    input(&mut app, "午休", now);
+    let wall = wall(2026, 4, 15, 7, 0);
+    let enter = || Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+    let (_, editor_frame) = render_frame(&app, 80, 24, now);
+    assert_eq!(
+        handle_event(&mut app, &editor_frame, enter(), wall, now),
+        EventOutcome::Notice
+    );
+    assert_eq!(app.notices.len(), 1);
+    let (_, tiny_frame) = render_frame(&app, 80, 2, now);
+    let interrupt = Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    assert_eq!(
+        handle_event(&mut app, &tiny_frame, interrupt, wall, now),
+        EventOutcome::Quit
+    );
+    assert_eq!(
+        handle_event(&mut app, &tiny_frame, enter(), wall, now),
+        EventOutcome::Ignored
+    );
+    assert_eq!(app.notices.len(), 1);
+
+    let (buffer, notice_frame) = render_frame(&app, 80, 24, now);
+    assert!(notice_frame.notice_visible);
+    assert!(buffer_text(&buffer).contains("确 认"));
+    assert_eq!(
+        handle_event(&mut app, &notice_frame, enter(), wall, now),
+        EventOutcome::Redraw
+    );
+    assert!(app.notices.is_empty());
+    let Some(Modal::Alarm(editor)) = &app.modal else {
+        panic!("expected the alarm editor");
+    };
+    assert_eq!(editor.name, "午休");
+    assert_eq!(editor.time.formatted(), "08:30");
+    assert_eq!(app.settings.alarms.len(), 1);
+}
+
+#[test]
+fn a_click_cannot_confirm_new_notices_using_the_previous_frame() {
+    let now = Instant::now();
+    let due = now + Duration::from_secs(1);
+    let alarm_wall = wall(2026, 4, 15, 7, 0);
+    let mut app = App::new(Settings::default());
+    app.settings.alarms.push(alarm("07:00", Repeat::Daily));
+    app.timer.phase = TimerPhase::Running(due);
+    input(&mut app, "a悉尼", now);
+
+    let (buffer, editor_frame) = render_frame(&app, 80, 24, now);
+    let click = left_click_at_label(&buffer, "添 加");
+    assert_eq!(
+        handle_event(
+            &mut app,
+            &editor_frame,
+            Event::Mouse(click),
+            alarm_wall,
+            due
+        ),
+        EventOutcome::Notice
+    );
+    assert_eq!(app.notices.len(), 2);
+
+    let (buffer, first_notice_frame) = render_frame(&app, 80, 24, due);
+    let confirm = left_click_at_label(&buffer, "确 认");
+    app.timer.phase = TimerPhase::Running(due);
+    assert_eq!(
+        handle_event(
+            &mut app,
+            &first_notice_frame,
+            Event::Mouse(confirm),
+            alarm_wall,
+            due
+        ),
+        EventOutcome::Notice
+    );
+    assert_eq!(app.notices.len(), 3);
+
+    let (buffer, updated_notice_frame) = render_frame(&app, 80, 24, due);
+    let confirm = left_click_at_label(&buffer, "确 认");
+    assert_eq!(
+        handle_event(
+            &mut app,
+            &updated_notice_frame,
+            Event::Mouse(confirm),
+            alarm_wall,
+            due
+        ),
+        EventOutcome::Redraw
+    );
+    assert!(app.notices.is_empty());
+    let Some(Modal::City(picker)) = &app.modal else {
+        panic!("expected the city picker");
+    };
+    assert_eq!(picker.query, "悉尼");
+    assert_eq!(app.settings.cities.len(), Settings::default().cities.len());
+}
+
+#[test]
+fn running_stopwatch_ignores_unused_input_and_redraws_after_valid_actions() {
+    let now = Instant::now();
+    let local = wall(2026, 4, 15, 7, 0);
+    let mut app = App::new(Settings::default());
+    input(&mut app, "3 ", now);
+    let (_, frame) = render_frame(&app, 80, 24, now);
+    let mut press = |code| {
+        handle_event(
+            &mut app,
+            &frame,
+            Event::Key(KeyEvent::new(code, KeyModifiers::NONE)),
+            local,
+            now,
+        )
+    };
+
+    assert_eq!(press(KeyCode::Char('x')), EventOutcome::Ignored);
+    assert_eq!(press(KeyCode::Char('3')), EventOutcome::Ignored);
+    assert_eq!(press(KeyCode::Down), EventOutcome::Ignored);
+    assert_eq!(press(KeyCode::Char('l')), EventOutcome::Redraw);
+    assert_eq!(press(KeyCode::Char(' ')), EventOutcome::Redraw);
+    assert_eq!(app.stopwatch.laps.len(), 1);
+    assert!(!app.stopwatch.is_running());
+}
+
+#[test]
 fn theme_preview_is_reversible_and_only_confirmation_persists() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("settings.json");
-    let store = || Store { path: path.clone() };
+    let store = || Store::new(path.clone());
     let now = Instant::now();
     let mut app = App::open(Ok(store()));
     app.page = Page::Stopwatch;
@@ -467,6 +668,7 @@ fn rounded_button_corners_are_clickable_at_minimum_size() {
     assert_eq!(buffer[Position::new(1, 19)].symbol(), "╰");
     assert_eq!(buffer[Position::new(6, 19)].symbol(), "╯");
     let action = targets
+        .mouse
         .action(MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: 1,
@@ -474,7 +676,7 @@ fn rounded_button_corners_are_clickable_at_minimum_size() {
             modifiers: KeyModifiers::NONE,
         })
         .unwrap();
-    assert!(!app.mouse(action, now));
+    assert_ne!(app.mouse(action, now), InputOutcome::Quit);
     assert!(matches!(app.modal, Some(Modal::City(_))));
 }
 
@@ -563,8 +765,18 @@ fn mouse_at_label(
     kind: MouseEventKind,
     now: Instant,
 ) {
-    let (buffer, targets) = render_frame(app, width, height, now);
-    let text = buffer_text(&buffer);
+    let (buffer, rendered) = render_frame(app, width, height, now);
+    let event = MouseEvent {
+        kind,
+        ..left_click_at_label(&buffer, label)
+    };
+    if let Some(action) = rendered.mouse.action(event) {
+        assert_ne!(app.mouse(action, now), InputOutcome::Quit);
+    }
+}
+
+fn left_click_at_label(buffer: &Buffer, label: &str) -> MouseEvent {
+    let text = buffer_text(buffer);
     let (row, column) = text
         .lines()
         .enumerate()
@@ -573,13 +785,11 @@ fn mouse_at_label(
                 .map(|byte| (row, line[..byte].chars().count()))
         })
         .unwrap_or_else(|| panic!("{label} is missing from:\n{text}"));
-    if let Some(action) = targets.action(MouseEvent {
-        kind,
+    MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
         column: column as u16,
         row: row as u16,
         modifiers: KeyModifiers::NONE,
-    }) {
-        assert!(!app.mouse(action, now));
     }
 }
 
@@ -591,10 +801,10 @@ fn render_buffer(app: &App, width: u16, height: u16) -> Buffer {
     render_frame(app, width, height, Instant::now()).0
 }
 
-fn render_frame(app: &App, width: u16, height: u16, now: Instant) -> (Buffer, ui::MouseTargets) {
+fn render_frame(app: &App, width: u16, height: u16, now: Instant) -> (Buffer, ui::RenderedFrame) {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     let wall = ZonedDateTime::new("2026-04-15T07:00:04Z".parse().unwrap(), TimeZone::UTC);
-    let mut targets = ui::MouseTargets::default();
+    let mut targets = ui::RenderedFrame::default();
     terminal
         .draw(|frame| targets = ui::draw(frame, app, &wall, now))
         .unwrap();

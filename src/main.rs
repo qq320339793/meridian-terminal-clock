@@ -12,17 +12,17 @@ use std::{
     time::{Duration, Instant},
 };
 
-use jiff::ZonedDateTime;
+use jiff::{ZonedDateTime, civil::DateTime};
 use ratatui::{
     DefaultTerminal,
     crossterm::{
-        event::{self, DisableMouseCapture, EnableMouseCapture, Event},
+        event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode},
         execute,
     },
 };
 
 use crate::{
-    app::{App, Page},
+    app::{App, InputOutcome, Page, is_interrupt},
     settings::Store,
 };
 
@@ -60,7 +60,8 @@ fn main() -> io::Result<()> {
 fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
     let mut dirty = true;
     let mut previous = None;
-    let mut mouse = ui::MouseTargets::default();
+    let mut last_draw = Instant::now();
+    let mut rendered = ui::RenderedFrame::default();
 
     loop {
         let now = Instant::now();
@@ -81,42 +82,85 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App) -> io::Result<()> {
             _ => None,
         };
         let second = (wall.timestamp().as_second(), wall.offset());
-        if dirty || previous != Some(second) || frame_interval.is_some() {
-            terminal.draw(|frame| mouse = ui::draw(frame, app, &wall, now))?;
+        let animation_due = frame_interval.is_some_and(|interval| now >= last_draw + interval);
+        if dirty || previous != Some(second) || animation_due {
+            terminal.draw(|frame| rendered = ui::draw(frame, app, &wall, now))?;
+            last_draw = now;
             dirty = false;
             previous = Some(second);
         }
 
-        if event::poll(frame_interval.unwrap_or(Duration::from_millis(100)))? {
-            match event::read()? {
-                Event::Key(key) => {
-                    let now = Instant::now();
-                    if app.tick(ZonedDateTime::now().datetime(), now) {
-                        bell();
-                    }
-                    if app.key(key, now) {
-                        return Ok(());
-                    }
+        let wait = frame_interval.map_or(Duration::from_millis(100), |interval| {
+            let nanos = (last_draw + interval)
+                .saturating_duration_since(Instant::now())
+                .as_nanos();
+            // Crossterm's Windows poll truncates the timeout to whole milliseconds.
+            Duration::from_millis(nanos.div_ceil(1_000_000) as u64)
+        });
+        if event::poll(wait)? {
+            let event = event::read()?;
+            match handle_event(
+                app,
+                &rendered,
+                event,
+                ZonedDateTime::now().datetime(),
+                Instant::now(),
+            ) {
+                EventOutcome::Quit => return Ok(()),
+                EventOutcome::Notice => {
+                    bell();
                     dirty = true;
                 }
-                Event::Mouse(event) => {
-                    if let Some(action) = mouse.action(event) {
-                        let now = Instant::now();
-                        if app.tick(ZonedDateTime::now().datetime(), now) {
-                            bell();
-                        } else if app.mouse(action, now) {
-                            return Ok(());
-                        }
-                        dirty = true;
-                    }
-                }
-                Event::Resize(_, _) => {
-                    mouse = ui::MouseTargets::default();
-                    dirty = true;
-                }
-                _ => {}
+                EventOutcome::Redraw => dirty = true,
+                EventOutcome::Ignored => {}
             }
         }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum EventOutcome {
+    Ignored,
+    Redraw,
+    Notice,
+    Quit,
+}
+
+fn handle_event(
+    app: &mut App,
+    rendered: &ui::RenderedFrame,
+    event: Event,
+    wall: DateTime,
+    now: Instant,
+) -> EventOutcome {
+    if matches!(event, Event::Key(key) if is_interrupt(key)) {
+        return EventOutcome::Quit;
+    }
+    if app.tick(wall, now) {
+        return EventOutcome::Notice;
+    }
+
+    let outcome = match event {
+        Event::Key(key) => {
+            if key.code == KeyCode::Enter && !app.notices.is_empty() && !rendered.notice_visible {
+                return EventOutcome::Ignored;
+            }
+            app.key(key, now)
+        }
+        Event::Mouse(event) => {
+            let Some(action) = rendered.mouse.action(event) else {
+                return EventOutcome::Ignored;
+            };
+            app.mouse(action, now)
+        }
+        Event::Resize(_, _) => InputOutcome::Changed,
+        _ => return EventOutcome::Ignored,
+    };
+
+    match outcome {
+        InputOutcome::Ignored => EventOutcome::Ignored,
+        InputOutcome::Changed => EventOutcome::Redraw,
+        InputOutcome::Quit => EventOutcome::Quit,
     }
 }
 
