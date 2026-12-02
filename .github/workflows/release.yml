@@ -49,12 +49,13 @@ jobs:
           $sourceRef = ("$env:REQUESTED_SOURCE").Trim()
           $expectedVersion = ''
           if ($sourceRef -cmatch '^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$') {
-            $versionRefs = @(git ls-remote --exit-code $repository "refs/heads/$sourceRef" "refs/tags/$sourceRef" "refs/tags/v$sourceRef")
-            if ($LASTEXITCODE -eq 2) {
+            $versionRefs = @(git ls-remote --refs $repository "refs/heads/$sourceRef" "refs/tags/$sourceRef" "refs/tags/v$sourceRef")
+            if ($LASTEXITCODE -ne 0) {
+              throw "Could not look up Git refs for $sourceRef."
+            }
+            if ($versionRefs.Count -eq 0) {
               $expectedVersion = $sourceRef
               $sourceRef = ''
-            } elseif ($LASTEXITCODE -ne 0) {
-              throw "Could not look up Git refs for $sourceRef."
             } elseif ($versionRefs.Count -eq 1 -and $versionRefs[0].EndsWith("`trefs/tags/v$sourceRef", [StringComparison]::Ordinal)) {
               $expectedVersion = $sourceRef
               $sourceRef = "refs/tags/v$sourceRef"
@@ -112,14 +113,15 @@ jobs:
           }
 
           $tagRef = "refs/tags/$releaseTag"
-          git show-ref --verify --quiet $tagRef
-          if ($LASTEXITCODE -eq 0) {
+          $localTagRefs = @(git for-each-ref --format='%(refname)' $tagRef)
+          if ($LASTEXITCODE -ne 0) {
+            throw "Could not check whether tag $releaseTag already exists."
+          }
+          if ($localTagRefs -ccontains $tagRef) {
             $tagCommit = git rev-parse "$tagRef^{commit}"
             if ($LASTEXITCODE -ne 0 -or $tagCommit -ne $sourceCommit) {
               throw "Tag $releaseTag points to a different commit. Use that tag as the source or bump the package version."
             }
-          } elseif ($LASTEXITCODE -ne 1) {
-            throw "Could not check whether tag $releaseTag already exists."
           }
           "RELEASE_TAG=$releaseTag" >> $env:GITHUB_ENV
           "release_tag=$releaseTag" >> $env:GITHUB_OUTPUT
