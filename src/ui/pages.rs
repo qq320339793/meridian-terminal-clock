@@ -71,6 +71,7 @@ fn world(
     mouse: &mut MouseTargets,
 ) {
     let area = inset(panel(frame, main, "本地时间", palette.accent, palette), 2);
+    let track_height = day_track_height(area);
     hero(
         frame,
         area,
@@ -87,10 +88,10 @@ fn world(
             ),
         ]),
         palette.accent,
-        2,
+        track_height,
         palette,
     );
-    track(frame, area, wall, &[], palette);
+    track(frame, bottom(area, track_height), wall, &[], palette);
 
     let list = inset(panel(frame, details, "城市时间", palette.text, palette), 1);
     let cities = &app.settings.cities;
@@ -161,6 +162,7 @@ fn alarms(
     mouse: &mut MouseTargets,
 ) {
     let area = inset(panel(frame, main, "闹钟刻度", palette.warning, palette), 2);
+    let track_height = day_track_height(area);
     let alarms = &app.settings.alarms;
     let selected = alarms.get(app.alarm);
     let enabled = alarms.iter().filter(|alarm| alarm.enabled).count();
@@ -186,7 +188,7 @@ fn alarms(
         &time,
         Line::from(line(status, palette.muted)),
         palette.warning,
-        2,
+        track_height,
         palette,
     );
     let markers: Vec<_> = alarms
@@ -194,7 +196,7 @@ fn alarms(
         .filter(|alarm| alarm.enabled)
         .map(|alarm| seconds_since_midnight(alarm.time))
         .collect();
-    track(frame, area, wall, &markers, palette);
+    track(frame, bottom(area, track_height), wall, &markers, palette);
 
     let title = format!("闹钟  ·  {enabled} 个启用");
     let list = inset(panel(frame, details, &title, palette.text, palette), 1);
@@ -354,6 +356,7 @@ fn timer(
     let remaining = app.timer.remaining(now);
     let ratio = remaining.as_secs_f64() / app.timer.duration.as_secs_f64();
     let finished = app.timer.phase == TimerPhase::Finished;
+    let progress_height = u16::from(area.height > art::DIGIT_HEIGHT);
     let (status, color) = match app.timer.phase {
         TimerPhase::Ready => ("○  就绪", palette.muted),
         TimerPhase::Running(_) => ("●  倒计时中", palette.accent),
@@ -370,12 +373,12 @@ fn timer(
         } else {
             palette.accent
         },
-        1,
+        progress_height,
         palette,
     );
     frame.render_widget(
         Paragraph::new(art::timer_bar(area.width, ratio, finished, palette)),
-        row(area, area.height.saturating_sub(1)),
+        bottom(area, progress_height),
     );
 
     let list = inset(panel(frame, details, "时长预设", palette.text, palette), 2);
@@ -432,10 +435,8 @@ fn hero(
     if available == 0 {
         return;
     }
-    let digit_height = if available >= 6 {
-        5
-    } else if available >= 4 {
-        3
+    let digit_height = if available >= art::DIGIT_HEIGHT {
+        art::DIGIT_HEIGHT
     } else {
         1
     };
@@ -461,8 +462,15 @@ fn bottom(area: Rect, height: u16) -> Rect {
     Rect::new(area.x, area.bottom() - height, area.width, height)
 }
 
-fn track(frame: &mut Frame, area: Rect, wall: &ZonedDateTime, markers: &[u32], palette: &Palette) {
-    let scale = bottom(area, 2);
+fn day_track_height(area: Rect) -> u16 {
+    if area.height >= art::DIGIT_HEIGHT + 3 {
+        2
+    } else {
+        1
+    }
+}
+
+fn track(frame: &mut Frame, scale: Rect, wall: &ZonedDateTime, markers: &[u32], palette: &Palette) {
     let track = art::day_track(
         scale.width,
         seconds_since_midnight(wall.time()),

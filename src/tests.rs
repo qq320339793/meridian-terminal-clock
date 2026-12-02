@@ -425,6 +425,39 @@ fn ui_renders_wide_compact_empty_notice_and_too_small_states() {
 }
 
 #[test]
+fn all_clock_pages_use_thin_line_digits_at_supported_sizes() {
+    let mut app = App::new(Settings::default());
+    let now = Instant::now();
+    app.stopwatch.toggle(now);
+
+    for storage_warning in [None, Some("配置暂时无法写入".into())] {
+        app.storage_warning = storage_warning;
+        for (width, height) in [(56, 20), (64, 20), (80, 24), (94, 20), (108, 28)] {
+            for page in Page::ALL {
+                app.page = page;
+                let (buffer, _) =
+                    render_frame(&app, width, height, now + Duration::from_millis(120));
+                let screen = buffer_text(&buffer);
+                assert!(
+                    screen.contains("╭─╮"),
+                    "missing thin line digits at {width}×{height}"
+                );
+                assert!(!screen.contains(['▄', '▀', '█']));
+                if page == Page::Stopwatch {
+                    assert!(screen.contains("╰─╯ ▪  ╵  ╰─╴"));
+                } else {
+                    assert!(
+                        screen
+                            .lines()
+                            .any(|line| line.contains('▪') && line.contains('│'))
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn rounded_button_corners_are_clickable_at_minimum_size() {
     let mut app = App::new(Settings::default());
     let now = Instant::now();

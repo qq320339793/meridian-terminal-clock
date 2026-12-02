@@ -10,7 +10,7 @@ use ratatui::{
 
 use super::{Palette, line};
 
-const DIGITS: [[&str; 3]; 10] = [
+const LINE_DIGITS: [[&str; 3]; 10] = [
     ["╭─╮", "│ │", "╰─╯"],
     [" ╷ ", " │ ", " ╵ "],
     ["╶─╮", "╭─╯", "╰─╴"],
@@ -23,74 +23,47 @@ const DIGITS: [[&str; 3]; 10] = [
     ["╭─╮", "╰─┤", "╶─╯"],
 ];
 
-const DOT_DIGITS: [[&str; 5]; 10] = [
-    [" ▄▄ ", "█  █", "█  █", "█  █", " ▀▀ "],
-    [" ▄█ ", "  █ ", "  █ ", "  █ ", " ▀▀▀"],
-    [" ▄▄ ", "▀  █", " ▄▀ ", "█   ", "▀▀▀▀"],
-    ["▄▄▄ ", "   █", " ▀▀▄", "   █", "▀▀▀ "],
-    ["▄  ▄", "█  █", " ▀▀█", "   █", "   ▀"],
-    ["▄▄▄▄", "█   ", "▀▀▀▄", "   █", "▀▀▀ "],
-    [" ▄▄▄", "█   ", "█▀▀▄", "█  █", " ▀▀ "],
-    ["▄▄▄▄", "   █", "  █ ", " █  ", " ▀  "],
-    [" ▄▄ ", "█  █", "▄▀▀▄", "█  █", " ▀▀ "],
-    [" ▄▄ ", "█  █", " ▀▀█", "   █", "▀▀▀ "],
-];
+pub const DIGIT_HEIGHT: u16 = 3;
 
 pub fn digits(frame: &mut Frame, area: Rect, text: &str, accent: Color, palette: &Palette) {
-    let large = area.height >= 5 && glyph_width(text, 4) <= usize::from(area.width);
-    let digit_width = if large { 4 } else { 3 };
-    let height = if large { 5 } else { 3 };
-    if area.height < height || glyph_width(text, digit_width) > usize::from(area.width) {
+    if area.height < DIGIT_HEIGHT || glyph_width(text) > usize::from(area.width) {
         let simplified = Line::styled(text, Style::new().fg(accent).bold()).centered();
         frame.render_widget(Paragraph::new(simplified), area);
         return;
     }
 
-    let mut rows = Vec::with_capacity(usize::from(height));
-    for row in 0..usize::from(height) {
-        let mut spans = Vec::new();
-        let mut fraction = false;
-        for (index, character) in text.chars().enumerate() {
+    let mut rows: [Vec<Span<'static>>; DIGIT_HEIGHT as usize] = std::array::from_fn(|_| Vec::new());
+    let mut fraction = false;
+    for (index, character) in text.chars().enumerate() {
+        let (glyph, color) = match character {
+            '0'..='9' => (
+                LINE_DIGITS[character as usize - '0' as usize],
+                if fraction { palette.dim } else { accent },
+            ),
+            ':' => ([" ", "▪", " "], palette.dim),
+            '.' => {
+                fraction = true;
+                ([" ", " ", "▪"], palette.dim)
+            }
+            _ => ([" "; 3], palette.muted),
+        };
+        for (spans, fragment) in rows.iter_mut().zip(glyph) {
             if index > 0 {
                 spans.push(Span::raw(" "));
             }
-            let (fragment, color) = match character {
-                '0'..='9' => {
-                    let digit = character as usize - '0' as usize;
-                    let fragment = if large {
-                        DOT_DIGITS[digit][row]
-                    } else {
-                        DIGITS[digit][row]
-                    };
-                    (fragment, if fraction { palette.dim } else { accent })
-                }
-                ':' => {
-                    let dot = (large && matches!(row, 1 | 3)) || (!large && row == 1);
-                    (if dot { "▪" } else { " " }, palette.dim)
-                }
-                '.' => {
-                    fraction = true;
-                    (
-                        if row + 1 == usize::from(height) {
-                            "▪"
-                        } else {
-                            " "
-                        },
-                        palette.dim,
-                    )
-                }
-                _ => (" ", palette.muted),
-            };
             spans.push(line(fragment, color));
         }
-        rows.push(Line::from(spans).centered());
     }
+    let rows: Vec<_> = rows
+        .into_iter()
+        .map(|spans| Line::from(spans).centered())
+        .collect();
     frame.render_widget(Paragraph::new(rows), area);
 }
 
-fn glyph_width(text: &str, digit_width: usize) -> usize {
+fn glyph_width(text: &str) -> usize {
     text.chars()
-        .map(|character| if character.is_ascii_digit() { digit_width } else { 1 } + 1)
+        .map(|character| if character.is_ascii_digit() { 4 } else { 2 })
         .sum::<usize>()
         .saturating_sub(1)
 }
