@@ -4,6 +4,13 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag to build and release
+        required: true
+        default: v0.3.0
+        type: string
 
 permissions:
   contents: write
@@ -14,23 +21,46 @@ jobs:
     runs-on: windows-latest
 
     steps:
-      - name: Check out source
-        uses: actions/checkout@v4
+      - name: Download source for the release tag
+        shell: pwsh
+        env:
+          RELEASE_TAG_INPUT: ${{ inputs.tag || github.ref_name }}
+        run: |
+          $releaseTag = $env:RELEASE_TAG_INPUT
+          if ($releaseTag -notmatch '^v[0-9A-Za-z][0-9A-Za-z._-]*$') {
+            throw "Release tag format is invalid."
+          }
+          $sourceArchive = Join-Path $env:RUNNER_TEMP "meridian-source.tar.gz"
+          $sourceDirectory = Join-Path $env:GITHUB_WORKSPACE "source"
+
+          Invoke-WebRequest -Uri "https://api.github.com/repos/$env:GITHUB_REPOSITORY/tarball/$releaseTag" -OutFile $sourceArchive
+          New-Item -ItemType Directory -Path $sourceDirectory -Force | Out-Null
+          tar.exe -xzf $sourceArchive -C $sourceDirectory --strip-components=1
+          if ($LASTEXITCODE -ne 0) {
+            throw "Could not unpack the release source."
+          }
+
+          "RELEASE_TAG=$releaseTag" >> $env:GITHUB_ENV
 
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@stable
 
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: source -> source/target
 
       - name: Run tests
         run: cargo test --locked
+        working-directory: source
 
       - name: Build optimized executable
         run: cargo build --locked --release
+        working-directory: source
 
       - name: Package release assets
         shell: pwsh
+        working-directory: source
         run: |
           $releaseDirectory = "target/release-assets"
           New-Item -ItemType Directory -Path $releaseDirectory -Force | Out-Null
@@ -40,7 +70,7 @@ jobs:
           $readme = Join-Path $releaseDirectory "README.md"
           Copy-Item "README.md" $readme
 
-          $archive = Join-Path $releaseDirectory "meridian-terminal-clock-${{ github.ref_name }}-windows-x86_64.zip"
+          $archive = Join-Path $releaseDirectory "meridian-terminal-clock-$env:RELEASE_TAG-windows-x86_64.zip"
           $releaseFiles = @($executable, $readme)
           Compress-Archive -Path $releaseFiles -DestinationPath $archive -CompressionLevel Optimal
 
@@ -50,11 +80,12 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          name: "子午线 ${{ github.ref_name }}"
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: "子午线 ${{ inputs.tag || github.ref_name }}"
           body: |
             Windows x64 发布版本，包含终端时钟程序和中文使用说明。
 
             下载并解压 ZIP 后运行 `meridian-terminal-clock.exe` 即可启动。
           files: |
-            target/release-assets/*.zip
-            target/release-assets/*.sha256
+            source/target/release-assets/*.zip
+            source/target/release-assets/*.sha256

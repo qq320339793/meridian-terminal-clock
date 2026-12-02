@@ -58,7 +58,7 @@ cargo run
 
 ## 发布
 
-向 GitHub 推送以 `v` 开头的版本标签后，GitHub Actions 会运行测试、构建 Windows x64 程序、生成包含可执行文件和本 README 的 ZIP，并自动发布 Release 与 SHA-256 校验文件。
+向 GitHub 推送以 `v` 开头的版本标签后，GitHub Actions 会运行测试、构建 Windows x64 程序、生成包含可执行文件和本 README 的 ZIP，并自动发布 Release 与 SHA-256 校验文件。也可以在 Actions 页面手动运行 “Build and release”，输入已有版本标签来构建或重试发布。
 
 ```sh
 git tag v0.3.0
