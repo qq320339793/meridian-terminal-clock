@@ -6,61 +6,113 @@ on:
       - "v*"
   workflow_dispatch:
     inputs:
-      tag:
-        description: Existing version tag to build and release
-        required: true
-        default: v0.3.1
+      source_ref:
+        description: Branch or tag to build. The package version determines the release tag.
+        required: false
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   release:
     name: Build Windows x64 release
     runs-on: windows-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      CARGO_TERM_COLOR: always
 
     steps:
-      - name: Download source for the release tag
+      - name: Detect remote Git object format
+        id: git_format
         shell: pwsh
         env:
-          RELEASE_TAG_INPUT: ${{ inputs.tag || github.ref_name }}
+          CHECKOUT_TOKEN: ${{ github.token }}
         run: |
-          $releaseTag = $env:RELEASE_TAG_INPUT
-          if ($releaseTag -notmatch '^v[0-9A-Za-z][0-9A-Za-z._-]*$') {
-            throw "Release tag format is invalid."
+          $server = $env:GITHUB_SERVER_URL.TrimEnd('/')
+          $repository = "$server/$env:GITHUB_REPOSITORY.git"
+          $credential = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("x-access-token:$env:CHECKOUT_TOKEN"))
+          Write-Output "::add-mask::$credential"
+          $env:GIT_CONFIG_COUNT = '1'
+          $env:GIT_CONFIG_KEY_0 = "http.$server/.extraheader"
+          $env:GIT_CONFIG_VALUE_0 = "AUTHORIZATION: basic $credential"
+          $head = git ls-remote --exit-code $repository HEAD
+          if ($LASTEXITCODE -ne 0 -or $head -notmatch '^([0-9a-f]{40}|[0-9a-f]{64})\s+HEAD$') {
+            throw "Could not determine the remote Git object format."
           }
-          $sourceArchive = Join-Path $env:RUNNER_TEMP "meridian-source.tar.gz"
-          $sourceDirectory = Join-Path $env:GITHUB_WORKSPACE "source"
+          $objectFormat = if ($Matches[1].Length -eq 40) { 'sha1' } else { 'sha256' }
+          "object_format=$objectFormat" >> $env:GITHUB_OUTPUT
 
-          Invoke-WebRequest -Uri "https://api.github.com/repos/$env:GITHUB_REPOSITORY/tarball/$releaseTag" -OutFile $sourceArchive
-          New-Item -ItemType Directory -Path $sourceDirectory -Force | Out-Null
-          tar.exe -xzf $sourceArchive -C $sourceDirectory --strip-components=1
+      - name: Check out source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        env:
+          GIT_DEFAULT_HASH: ${{ steps.git_format.outputs.object_format }}
+        with:
+          ref: ${{ inputs.source_ref || github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      - name: Derive and verify release tag
+        id: source
+        shell: pwsh
+        env:
+          TRIGGER_REF_TYPE: ${{ github.ref_type }}
+          TRIGGER_REF_NAME: ${{ github.ref_name }}
+        run: |
+          $sourceCommit = git rev-parse --verify 'HEAD^{commit}'
           if ($LASTEXITCODE -ne 0) {
-            throw "Could not unpack the release source."
+            throw "Could not determine the checked-out Git commit."
           }
 
-          "RELEASE_TAG=$releaseTag" >> $env:GITHUB_ENV
+          $metadata = cargo metadata --locked --no-deps --format-version 1
+          if ($LASTEXITCODE -ne 0) {
+            throw "Could not read Cargo package metadata."
+          }
+          $manifest = [IO.Path]::GetFullPath((Join-Path $env:GITHUB_WORKSPACE "Cargo.toml"))
+          $package = ($metadata | ConvertFrom-Json).packages | Where-Object {
+            [IO.Path]::GetFullPath($_.manifest_path) -eq $manifest
+          }
+          if (-not $package.version) {
+            throw "Could not determine the package version from Cargo.toml."
+          }
 
-      - name: Install stable Rust
-        uses: dtolnay/rust-toolchain@stable
+          $releaseTag = "v$($package.version)"
+          if ($env:TRIGGER_REF_TYPE -eq "tag" -and $releaseTag -ne $env:TRIGGER_REF_NAME) {
+            throw "Tag $env:TRIGGER_REF_NAME does not match $releaseTag from Cargo.toml."
+          }
+
+          $tagRef = "refs/tags/$releaseTag"
+          git show-ref --verify --quiet $tagRef
+          if ($LASTEXITCODE -eq 0) {
+            $tagCommit = git rev-parse "$tagRef^{commit}"
+            if ($LASTEXITCODE -ne 0 -or $tagCommit -ne $sourceCommit) {
+              throw "Tag $releaseTag points to a different commit. Use that tag as the source or bump the package version."
+            }
+          } elseif ($LASTEXITCODE -ne 1) {
+            throw "Could not check whether tag $releaseTag already exists."
+          }
+          "RELEASE_TAG=$releaseTag" >> $env:GITHUB_ENV
+          "release_tag=$releaseTag" >> $env:GITHUB_OUTPUT
+          "source_commit=$sourceCommit" >> $env:GITHUB_OUTPUT
 
       - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: source -> source/target
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Run tests
         run: cargo test --locked
-        working-directory: source
 
       - name: Build optimized executable
         run: cargo build --locked --release
-        working-directory: source
 
       - name: Package release assets
         shell: pwsh
-        working-directory: source
         run: |
           $releaseDirectory = "target/release-assets"
           New-Item -ItemType Directory -Path $releaseDirectory -Force | Out-Null
@@ -78,14 +130,17 @@ jobs:
           "$checksum  $(Split-Path -Leaf $archive)" | Out-File -FilePath "$archive.sha256" -Encoding ascii
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
-          tag_name: ${{ inputs.tag || github.ref_name }}
-          name: "子午线 ${{ inputs.tag || github.ref_name }}"
+          tag_name: ${{ steps.source.outputs.release_tag }}
+          target_commitish: ${{ steps.source.outputs.source_commit }}
+          name: "子午线 ${{ steps.source.outputs.release_tag }}"
           body: |
             Windows x64 发布版本，包含终端时钟程序和中文使用说明。
 
             下载并解压 ZIP 后运行 `meridian-terminal-clock.exe` 即可启动。
           files: |
-            source/target/release-assets/*.zip
-            source/target/release-assets/*.sha256
+            target/release-assets/*.zip
+            target/release-assets/*.sha256
+          overwrite_files: true
+          fail_on_unmatched_files: true
