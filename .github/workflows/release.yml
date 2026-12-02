@@ -1,0 +1,60 @@
+name: Build and release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build Windows x64 release
+    runs-on: windows-latest
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Build optimized executable
+        run: cargo build --locked --release
+
+      - name: Package release assets
+        shell: pwsh
+        run: |
+          $releaseDirectory = "target/release-assets"
+          New-Item -ItemType Directory -Path $releaseDirectory -Force | Out-Null
+
+          $executable = Join-Path $releaseDirectory "meridian-terminal-clock.exe"
+          Copy-Item "target/release/rust-project.exe" $executable
+          $readme = Join-Path $releaseDirectory "README.md"
+          Copy-Item "README.md" $readme
+
+          $archive = Join-Path $releaseDirectory "meridian-terminal-clock-${{ github.ref_name }}-windows-x86_64.zip"
+          $releaseFiles = @($executable, $readme)
+          Compress-Archive -Path $releaseFiles -DestinationPath $archive -CompressionLevel Optimal
+
+          $checksum = (Get-FileHash -Path $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$checksum  $(Split-Path -Leaf $archive)" | Out-File -FilePath "$archive.sha256" -Encoding ascii
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "子午线 ${{ github.ref_name }}"
+          body: |
+            Windows x64 发布版本，包含终端时钟程序和中文使用说明。
+
+            下载并解压 ZIP 后运行 `meridian-terminal-clock.exe` 即可启动。
+          files: |
+            target/release-assets/*.zip
+            target/release-assets/*.sha256

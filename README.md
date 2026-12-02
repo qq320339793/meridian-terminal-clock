@@ -55,3 +55,12 @@ cargo run
 ## 配置
 
 城市、闹钟和主题会自动保存在用户数据目录的 `settings.json` 中。Windows 上位于 `%LOCALAPPDATA%\MeridianClock\data\`，macOS 上位于 `~/Library/Application Support/MeridianClock/`，Linux 上位于 `$XDG_DATA_HOME/meridianclock/`（默认是 `~/.local/share/meridianclock/`）。秒表圈次和倒计时进度只保留在当前会话中。
+
+## 发布
+
+向 GitHub 推送以 `v` 开头的版本标签后，GitHub Actions 会运行测试、构建 Windows x64 程序、生成包含可执行文件和本 README 的 ZIP，并自动发布 Release 与 SHA-256 校验文件。
+
+```sh
+git tag v0.3.0
+git push origin v0.3.0
+```
