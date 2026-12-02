@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       source_ref:
-        description: Branch or tag to build. The package version determines the release tag.
+        description: Branch, tag, or package version to build (for example, main, v0.3.2, or 0.3.2).
         required: false
         type: string
 
@@ -25,11 +25,12 @@ jobs:
       CARGO_TERM_COLOR: always
 
     steps:
-      - name: Detect remote Git object format
-        id: git_format
+      - name: Resolve release source and Git object format
+        id: checkout
         shell: pwsh
         env:
           CHECKOUT_TOKEN: ${{ github.token }}
+          REQUESTED_SOURCE: ${{ inputs.source_ref }}
         run: |
           $server = $env:GITHUB_SERVER_URL.TrimEnd('/')
           $repository = "$server/$env:GITHUB_REPOSITORY.git"
@@ -45,12 +46,29 @@ jobs:
           $objectFormat = if ($Matches[1].Length -eq 40) { 'sha1' } else { 'sha256' }
           "object_format=$objectFormat" >> $env:GITHUB_OUTPUT
 
+          $sourceRef = ("$env:REQUESTED_SOURCE").Trim()
+          $expectedVersion = ''
+          if ($sourceRef -cmatch '^[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$') {
+            $versionRefs = @(git ls-remote --exit-code $repository "refs/heads/$sourceRef" "refs/tags/$sourceRef" "refs/tags/v$sourceRef")
+            if ($LASTEXITCODE -eq 2) {
+              $expectedVersion = $sourceRef
+              $sourceRef = ''
+            } elseif ($LASTEXITCODE -ne 0) {
+              throw "Could not look up Git refs for $sourceRef."
+            } elseif ($versionRefs.Count -eq 1 -and $versionRefs[0].EndsWith("`trefs/tags/v$sourceRef", [StringComparison]::Ordinal)) {
+              $expectedVersion = $sourceRef
+              $sourceRef = "refs/tags/v$sourceRef"
+            }
+          }
+          "source_ref=$sourceRef" >> $env:GITHUB_OUTPUT
+          "expected_version=$expectedVersion" >> $env:GITHUB_OUTPUT
+
       - name: Check out source
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         env:
-          GIT_DEFAULT_HASH: ${{ steps.git_format.outputs.object_format }}
+          GIT_DEFAULT_HASH: ${{ steps.checkout.outputs.object_format }}
         with:
-          ref: ${{ inputs.source_ref || github.ref }}
+          ref: ${{ steps.checkout.outputs.source_ref }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -65,6 +83,7 @@ jobs:
         env:
           TRIGGER_REF_TYPE: ${{ github.ref_type }}
           TRIGGER_REF_NAME: ${{ github.ref_name }}
+          EXPECTED_VERSION: ${{ steps.checkout.outputs.expected_version }}
         run: |
           $sourceCommit = git rev-parse --verify 'HEAD^{commit}'
           if ($LASTEXITCODE -ne 0) {
@@ -81,6 +100,10 @@ jobs:
           }
           if (-not $package.version) {
             throw "Could not determine the package version from Cargo.toml."
+          }
+
+          if ($env:EXPECTED_VERSION -and $package.version -cne $env:EXPECTED_VERSION) {
+            throw "Requested package version $env:EXPECTED_VERSION, but the selected source declares $($package.version) in Cargo.toml."
           }
 
           $releaseTag = "v$($package.version)"

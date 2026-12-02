@@ -20,4 +20,6 @@ cargo run
 
 ## 发布
 
-在 GitHub Actions 手动运行 **Build and release**，可用 `source_ref` 指定分支或标签。工作流运行测试，按 `Cargo.toml` 的版本发布 Windows x64 ZIP 和 SHA-256 校验文件。缺少 `v<版本号>` 标签时会自动创建，已有标签须指向本次构建的提交。推送匹配的标签也会触发发布。
+在 GitHub Actions 手动运行 **Build and release**。留空 `source_ref` 时构建所选分支或标签，也可填写 `main` 或 `v0.3.2` 指定源码。填写 `0.3.2` 时，工作流先查找同名分支或标签，再查找 `v0.3.2`。如果都找不到，就构建所选分支并校验 `Cargo.toml` 中的版本。
+
+工作流运行测试，按 `Cargo.toml` 的版本发布 Windows x64 ZIP 和 SHA-256 校验文件。缺少 `v<版本号>` 标签时会自动创建，已有标签须指向本次构建的提交。推送匹配的标签也会触发发布。
